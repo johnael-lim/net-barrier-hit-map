@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Badminton Hit Map (Stable)</title>
+  <style>
+    :root{
+      --bg:#f7f7f8; --card:#ffffff; --ink:#222; --muted:#666;
+      --accent:#0f62fe; --ok:#2e7d32; --warn:#FFC107; --bad:#e53935;
+      --btn:#2d2d2d; --btn2:#0f62fe; --btn3:#9C27B0; --btn4:#e53935; --btn5:#455A64;
+      --ring:#e5e7eb;
+    }
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink);margin:0}
+    .wrap{max-width:980px;margin:24px auto;padding:0 16px}
+    .card{background:var(--card);border:1px solid var(--ring);border-radius:14px;box-shadow:0 6px 20px rgba(0,0,0,.06);padding:18px}
+    h1{font-size:22px;margin:0 0 8px}
+    .sub{color:var(--muted);font-size:15px;margin:0 0 14px}
+    #court{border:2px solid #333;background:#7ec850;touch-action:none;display:block;margin:12px auto;border-radius:10px}
+    .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
+    input{padding:10px 12px;border-radius:10px;border:1px solid var(--ring);font-size:15px;width:100%}
+    .toolbar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:10px 0}
+    .btn{padding:10px 14px;border-radius:10px;border:none;cursor:pointer;color:#fff;font-weight:600}
+    .btn.dark{background:var(--btn)}
+    .btn.blue{background:var(--btn2)}
+    .btn.purple{background:var(--btn3)}
+    .btn.red{background:var(--btn4)}
+    .btn.slate{background:var(--btn5)}
+    .legend{display:flex;flex-wrap:wrap;gap:16px;justify-content:center;margin:10px 0 4px}
+    .legend-item{font-size:14px;color:var(--muted)}
+    .color-box{width:14px;height:14px;border:1px solid #333;display:inline-block;vertical-align:middle;margin-right:6px;border-radius:3px}
+    .blue-box{background:blue}
+    .red-box{background:red}
+    .green-box{background:#2e7d32}
+    .amber-box{background:#FFC107}
+    .poor-box{background:#e53935}
+    .notice{background:#f5faff;border:1px solid #e8f0fe;color:#1f3a65;border-radius:10px;padding:12px;margin:10px 0;font-size:15px}
+    .count{font-size:15px;color:var(--muted);text-align:center;margin:6px 0 0}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Badminton Hit Map</h1>
+      <p class="sub">Tap once for the <b>opponent’s position</b> (appears immediately), then tap the <b>shot placement</b>.</p>
+
+      <div class="grid">
+        <input type="text" id="observerName" placeholder="Observer Name" />
+        <input type="text" id="playerName" placeholder="Player Name" />
+        <input type="date" id="sessionDate" />
+      </div>
+
+      <div class="notice">
+        Tips: Use <b>Undo</b> to remove the last entry. Toggle <b>Fade</b> if you want every hit at full opacity. PDF report includes the current canvas and feedback summary.
+      </div>
+
+      <canvas id="court" width="800" height="400"></canvas>
+
+      <div class="legend">
+        <div class="legend-item"><span class="color-box blue-box"></span>Shot Placement</div>
+        <div class="legend-item" id="opponentLegend"><span class="color-box red-box"></span>Opponent Position</div>
+        <div class="legend-item"><span class="color-box green-box"></span>Line: Excellent</div>
+        <div class="legend-item"><span class="color-box amber-box"></span>Line: Good</div>
+        <div class="legend-item"><span class="color-box poor-box"></span>Line: Poor</div>
+      </div>
+
+      <div class="toolbar">
+        <button id="generateReport" class="btn dark">Generate PDF</button>
+        <button id="toggleOpponentModeBtn" class="btn blue">Without Opponent Mode</button>
+        <button id="toggleFadeBtn" class="btn slate">Fade: ON</button>
+        <button id="resetMap" class="btn red">Reset Map</button>
+        <button id="undoLast" class="btn purple">Undo Last</button>
+      </div>
+
+      <p id="shotCount" class="count">Total Shots: 0</p>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script>
+    const canvas = document.getElementById("court");
+    const ctx = canvas.getContext("2d");
+
+    // --- State ---
+    let shots = [];                  // [{oppX,oppY,shotX,shotY,shotTime,returnTime}]
+    let awaitingOpponent = false;
+    let lastShot = null;
+    let withOpponentMode = true;     // default: ON
+    let fadeEnabled = true;          // default: ON
+
+    // --- Court constants ---
+    const COURT_LENGTH_M = 13.40;
+    const COURT_WIDTH_M  = 6.10;
+    const COURT_PX_X = 800;
+    const COURT_PX_Y = 400;
+    const PXM = COURT_PX_X / COURT_LENGTH_M; // px per meter
+    const netX = COURT_PX_X / 2;             // vertical net line x
+    const PXY = COURT_PX_Y / COURT_WIDTH_M;  // px per meter for Y
+
+    // Zones within a HALF court (net → baseline)
+    const HALF_LEN_M = COURT_LENGTH_M / 2;     // 6.7 m
+    const FRONT_M = 2.0;                       // front court band from net
+    const BACK_M  = HALF_LEN_M - 2.0;          // back court = last ~2m near baseline
+    const FRONT_PX = FRONT_M * PXM;
+    const BACK_PX  = BACK_M  * PXM;
+
+    // Side proximity for "corner" detection
+    const SIDE_NEAR_M = 0.5;
+    const SIDE_NEAR_PX = SIDE_NEAR_M * PXY;
+
+    // Colors
+    const COLOR_EXCELLENT = "#2e7d32";
+    const COLOR_GOOD      = "#FFC107";
+    const COLOR_POOR      = "#e53935";
+
+    // --- Court drawing ---
+    function mToPxX(m){ return m * PXM; }
+    function drawCourt() {
+      // Base
+      ctx.fillStyle = "#7ec850";
+      ctx.fillRect(0, 0, COURT_PX_X, COURT_PX_Y);
+
+      // Outer boundary
+      ctx.strokeStyle = "white"; ctx.lineWidth = 2;
+      ctx.strokeRect(0, 0, COURT_PX_X, COURT_PX_Y);
+
+      // Net (middle)
+      ctx.strokeStyle = "black"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(netX, 0); ctx.lineTo(netX, COURT_PX_Y); ctx.stroke();
+
+      // Singles sidelines (horizontal lines at top/bottom within y)
+      const singlesWidthPx = (5.18 / COURT_WIDTH_M) * COURT_PX_Y;
+      const singlesOffset = (COURT_PX_Y - singlesWidthPx) / 2;
+      ctx.strokeStyle = "white"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, singlesOffset); ctx.lineTo(COURT_PX_X, singlesOffset);
+      ctx.moveTo(0, COURT_PX_Y - singlesOffset); ctx.lineTo(COURT_PX_X, COURT_PX_Y - singlesOffset);
+      ctx.stroke();
+
+      // Short service lines: 1.98 m from net on each side (vertical)
+      const ssPx = mToPxX(1.98);
+      ctx.beginPath();
+      ctx.moveTo(netX - ssPx, 0); ctx.lineTo(netX - ssPx, COURT_PX_Y);
+      ctx.moveTo(netX + ssPx, 0); ctx.lineTo(netX + ssPx, COURT_PX_Y);
+      ctx.stroke();
+
+      // Doubles long service lines: 0.76 m inside each baseline (vertical)
+      const dlsPx = mToPxX(0.76);
+      ctx.beginPath();
+      ctx.moveTo(dlsPx, 0); ctx.lineTo(dlsPx, COURT_PX_Y);
+      ctx.moveTo(COURT_PX_X - dlsPx, 0); ctx.lineTo(COURT_PX_X - dlsPx, COURT_PX_Y);
+      ctx.stroke();
+
+      // Center service line (horizontal between short service lines)
+      ctx.beginPath();
+      ctx.moveTo(netX - ssPx, COURT_PX_Y/2); ctx.lineTo(netX + ssPx, COURT_PX_Y/2);
+      ctx.stroke();
+    }
+
+    // --- Helpers ---
+    function ensureSameHalf(oppX, shotX){
+      const oppOnLeft  = oppX < netX;
+      const shotOnLeft = shotX < netX;
+      if (oppOnLeft !== shotOnLeft){
+        return netX + (netX - oppX);
+      }
+      return oppX;
+    }
+    function distFromNetInHalf(x){ return Math.abs(x - netX); }
+    function isFront(d){ return d <= FRONT_PX; }
+    function isBack(d){ return d >= BACK_PX; }
+    function isNearTop(y){ return y <= SIDE_NEAR_PX; }
+    function isNearBottom(y){ return (COURT_PX_Y - y) <= SIDE_NEAR_PX; }
+
+    function cornerLabel(x,y){
+      const d = distFromNetInHalf(x);
+      const front = isFront(d), back = isBack(d);
+      if (front && isNearTop(y)) return "front-left";
+      if (front && isNearBottom(y)) return "front-right";
+      if (back && isNearTop(y)) return "back-left";
+      if (back && isNearBottom(y)) return "back-right";
+      return null;
+    }
+    function oppositeCorners(c1,c2){
+      if (!c1 || !c2) return false;
+      const pair = new Set([c1,c2]);
+      return (pair.has("front-left") && pair.has("back-right")) ||
+             (pair.has("front-right") && pair.has("back-left"));
+    }
+
+    // --- Shot quality ---
+    function getShotQuality(shot){
+      if (!shot || shot.shotX == null || shot.shotY == null || shot.oppX == null || shot.oppY == null) return null;
+      const oppXOnShotHalf = ensureSameHalf(shot.oppX, shot.shotX);
+      const shotDist = distFromNetInHalf(shot.shotX);
+      const oppDist  = distFromNetInHalf(oppXOnShotHalf);
+      const shotCorner = cornerLabel(shot.shotX, shot.shotY);
+      const oppCorner  = cornerLabel(oppXOnShotHalf, shot.oppY);
+
+      if ((isBack(shotDist) && isFront(oppDist)) || (isFront(shotDist) && isBack(oppDist))) return "excellent";
+      if (oppositeCorners(shotCorner, oppCorner)) return "excellent";
+
+      const sep = Math.hypot(shot.shotX - oppXOnShotHalf, shot.shotY - shot.oppY);
+      if (sep >= 2.8 * PXM) return "good";
+      return "poor";
+    }
+    function qualityToColor(q){
+      if (q === "excellent") return COLOR_EXCELLENT;
+      if (q === "good")      return COLOR_GOOD;
+      if (q === "poor")      return COLOR_POOR;
+      return "black";
+    }
+
+    function getZone(x,y){
+      const pctX = (x / COURT_PX_X) * 100;
+      let zone = (pctX <= 15) ? "Backcourt" : (pctX <= 35) ? "Midcourt" : (pctX <= 65) ? "Frontcourt" : (pctX <= 85) ? "Midcourt" : "Backcourt";
+      zone += (y < COURT_PX_Y/2) ? "-Left" : "-Right";
+      return zone;
+    }
+
+    // --- Rendering ---
+    function drawData(){
+      const n = shots.length;
+      shots.forEach((s, i) => {
+        const alpha = fadeEnabled ? (0.3 + 0.7 * ((i + 1) / n)) : 1.0;
+        ctx.save(); ctx.globalAlpha = alpha;
+
+        // shot
+        if (s.shotX != null){
+          ctx.fillStyle = "blue";
+          ctx.beginPath(); ctx.arc(s.shotX, s.shotY, 6, 0, Math.PI*2); ctx.fill();
+          ctx.fillStyle = "black"; ctx.font = "14px Arial"; ctx.fillText(i+1, s.shotX + 8, s.shotY - 8);
+        }
+        // opponent
+        if (withOpponentMode && s.oppX != null && s.oppY != null){
+          ctx.fillStyle = "red";
+          ctx.beginPath(); ctx.arc(s.oppX, s.oppY, 6, 0, Math.PI*2); ctx.fill();
+          if (s.shotX != null){
+            const q = getShotQuality(s);
+            ctx.strokeStyle = qualityToColor(q);
+            ctx.lineWidth = 3; ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(s.oppX, s.oppY);
+            ctx.lineTo(s.shotX, s.shotY);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      });
+
+      // immediate first tap preview
+      if (withOpponentMode && awaitingOpponent && lastShot && lastShot.oppX != null){
+        ctx.save(); ctx.globalAlpha = 0.95;
+        ctx.fillStyle = "red";
+        ctx.beginPath(); ctx.arc(lastShot.oppX, lastShot.oppY, 6, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = "black"; ctx.font = "14px Arial";
+        ctx.fillText("Tap shot placement", lastShot.oppX + 10, lastShot.oppY - 10);
+        ctx.restore();
+      }
+    }
+
+    function redraw(){
+      ctx.clearRect(0, 0, COURT_PX_X, COURT_PX_Y);
+      drawCourt();
+      drawData();
+      document.getElementById("shotCount").textContent = `Total Shots: ${shots.length}`;
+    }
+
+    // --- Interaction ---
+    function handleTap(x,y){
+      if (withOpponentMode){
+        if (!awaitingOpponent){
+          lastShot = { oppX:x, oppY:y, shotTime:Date.now() };
+          awaitingOpponent = true;
+        } else {
+          if (lastShot){
+            lastShot.shotX = x; lastShot.shotY = y; lastShot.returnTime = Date.now();
+            shots.push(lastShot);
+          }
+          awaitingOpponent = false; lastShot = null;
+        }
+      } else {
+        shots.push({ shotX:x, shotY:y, shotTime:Date.now() });
+      }
+      redraw();
+    }
+
+    canvas.addEventListener("click", e => {
+      const r = canvas.getBoundingClientRect();
+      handleTap(e.clientX - r.left, e.clientY - r.top);
+    });
+    canvas.addEventListener("touchstart", e => {
+      e.preventDefault();
+      const r = canvas.getBoundingClientRect();
+      const t = e.touches[0];
+      handleTap(t.clientX - r.left, t.clientY - r.top);
+    });
+
+    document.getElementById("toggleOpponentModeBtn").addEventListener("click", () => {
+      withOpponentMode = !withOpponentMode;
+      document.getElementById("toggleOpponentModeBtn").textContent = withOpponentMode ? "Without Opponent Mode" : "With Opponent Mode";
+      document.getElementById("opponentLegend").style.display = withOpponentMode ? "inline-block" : "none";
+      awaitingOpponent = false; lastShot = null; redraw();
+    });
+
+    document.getElementById("toggleFadeBtn").addEventListener("click", () => {
+      fadeEnabled = !fadeEnabled;
+      document.getElementById("toggleFadeBtn").textContent = `Fade: ${fadeEnabled ? "ON" : "OFF"}`;
+      redraw();
+    });
+
+    document.getElementById("undoLast").addEventListener("click", () => {
+      if (shots.length > 0) shots.pop();
+      else if (awaitingOpponent){ awaitingOpponent = false; lastShot = null; }
+      redraw();
+    });
+
+    document.getElementById("resetMap").addEventListener("click", () => {
+      shots = []; awaitingOpponent = false; lastShot = null;
+      document.getElementById("observerName").value = "";
+      document.getElementById("playerName").value = "";
+      document.getElementById("sessionDate").value = "";
+      redraw();
+    });
+
+    // --- Feedback (kid-friendly) ---
+    function analyzeIndividualShot(shot, idx){
+      if (shot.oppX == null || shot.oppY == null || shot.shotX == null || shot.shotY == null)
+        return `Shot ${idx}: Not applicable (missing opponent or shot data).`;
+
+      const q = getShotQuality(shot);
+      const qText = (q === "excellent")
+        ? "Excellent: Strong front–back change or cross-court corner that made it very hard to return."
+        : (q === "good")
+          ? "Good: Clear separation that forced the opponent to move."
+          : "Needs Improvement: Try placing the shot farther from your opponent to make it harder to return.";
+
+      const zone = getZone(shot.shotX, shot.shotY);
+      const shotSide = shot.shotY < COURT_PX_Y/2 ? "Left" : "Right";
+      const oppSide  = shot.oppY  < COURT_PX_Y/2 ? "Left" : "Right";
+
+      const oppDist = distFromNetInHalf(ensureSameHalf(shot.oppX, shot.shotX));
+      const shotDist = distFromNetInHalf(shot.shotX);
+      let oppFeedback = "";
+      if (isFront(oppDist) && isBack(shotDist)) {
+        oppFeedback = "Excellent! You forced your opponent to move far back, creating pressure.";
+      } else if (isBack(oppDist) && isFront(shotDist)) {
+        oppFeedback = "Good play! You drew your opponent closer to the net, making them cover more ground.";
+      } else if (Math.abs(shot.shotX - shot.oppX) < 40 && Math.abs(shot.shotY - shot.oppY) < 40) {
+        oppFeedback = "Be careful — hitting close to your opponent gives them an easy return. Aim for where they are not.";
+      } else {
+        oppFeedback = "Well done! You are placing your shots smartly into empty spaces.";
+      }
+
+      const sideNote = (shotSide !== oppSide)
+        ? "Targeted the opposite side from the opponent — good court opening."
+        : "Landed on the same side as the opponent — try switching sides to create space.";
+
+      return `Shot ${idx}: ${qText}\nPlacement zone: ${zone}.\n${sideNote}\n${oppFeedback}`;
+    }
+
+    function analyzeAllShots(){
+      if (shots.length === 0) return { text: "No shots recorded.", overall: "" };
+
+      const total = shots.length;
+      if (withOpponentMode){
+        let exc=0, good=0, poor=0;
+        shots.forEach(s => {
+          const q = getShotQuality(s);
+          if (q === "excellent") exc++; else if (q === "good") good++; else poor++;
+        });
+        const pct = v => ((v/total)*100).toFixed(1);
+
+        const parts = [];
+        parts.push("Shot Quality Breakdown");
+        parts.push(`• Excellent: ${pct(exc)}%`);
+        parts.push(`• Good: ${pct(good)}%`);
+        parts.push(`• Needs Improvement: ${pct(poor)}%`);
+        parts.push("");
+        parts.push("What the ratings mean");
+        parts.push("• Excellent: A strong front-to-back change or cross-court shot that made it very difficult for your opponent to return.");
+        parts.push("• Good: Clear separation that forced the opponent to move.");
+        parts.push("• Needs Improvement: Try placing the shot farther from your opponent to make it harder to return.");
+        parts.push("");
+        parts.push("Detailed Shot Analysis");
+
+        shots.forEach((s,i) => {
+          parts.push("");
+          parts.push(analyzeIndividualShot(s, i+1));
+          parts.push("");
+        });
+
+        let overall = "";
+        if (exc/total > 0.5) {
+          overall = "Great job! Most shots were excellent and forced big movements. Keep using depth and corners.";
+        } else if (good/total > 0.5) {
+          overall = "Well done! Many shots created movement. Aim a bit deeper or wider to turn more shots into excellent ones.";
+        } else {
+          overall = "Let’s improve placement. Try aiming for open spaces, use both sides, and mix front vs back more often.";
+        }
+
+        parts.push("");
+        parts.push("Overall Feedback");
+        parts.push(overall);
+
+        return { text: parts.join("\\n"), overall };
+      }
+
+      // WITHOUT opponent mode → rubric-based
+      const leftCount = shots.filter(s => s.shotY < COURT_PX_Y/2).length;
+      const rightCount = total - leftCount;
+      const frontCount = shots.filter(s => distFromNetInHalf(s.shotX) <= FRONT_PX).length;
+      const backCount  = shots.filter(s => distFromNetInHalf(s.shotX) >= BACK_PX).length;
+      const midCount   = total - frontCount - backCount;
+      const pct = (v)=> ((v/total)*100).toFixed(1);
+
+      const parts = [];
+      parts.push("Shot Distribution Feedback");
+      parts.push("");
+      parts.push(`Total Shots: ${total}`);
+      parts.push(`• Front Court: ${pct(frontCount)}%`);
+      parts.push(`• Mid Court: ${pct(midCount)}%`);
+      parts.push(`• Back Court: ${pct(backCount)}%`);
+      parts.push(`• Left Side: ${pct(leftCount)}%`);
+      parts.push(`• Right Side: ${pct(rightCount)}%`);
+      parts.push("");
+
+      if (frontCount > backCount && frontCount > midCount) {
+        parts.push("You are playing too close to the net. Try using the back court more to push your opponent further and create space.");
+      } else if (backCount > frontCount && backCount > midCount) {
+        parts.push("You are relying on long shots. Mix in some front-court shots to keep your opponent guessing.");
+      } else if (midCount > frontCount && midCount > backCount) {
+        parts.push("Shots are too central, making it easier for your opponent. Aim for deeper or wider areas to make it harder to return.");
+      } else {
+        parts.push("Great use of court depth! You are making your opponent move in all directions.");
+      }
+
+      if (leftCount > total * 0.7 || rightCount > total * 0.7) {
+        parts.push("You are playing too much on one side. Use both sides of the court to stretch your opponent.");
+      } else if (Math.abs(leftCount - rightCount) <= total * 0.2) {
+        parts.push("Good variation across the court width. Keep making your opponent move side-to-side.");
+      } else {
+        parts.push("Avoid the middle. Target corners or sidelines to make your shots more challenging.");
+      }
+
+      if (frontCount/total > 0.8 || backCount/total > 0.8 || midCount/total > 0.8) {
+        parts.push("You are too predictable. Try aiming at different parts of the court.");
+      } else if (frontCount/total >= 0.3 && backCount/total >= 0.3 && leftCount/total >= 0.3 && rightCount/total >= 0.3) {
+        parts.push("Good variation! You are making your game less predictable.");
+      } else if (midCount/total > 0.6) {
+        parts.push("Consistency is good, but challenge yourself to aim deeper or wider.");
+      }
+
+      if (backCount > total*0.3 && frontCount > total*0.3 && Math.abs(leftCount - rightCount) <= total*0.2) {
+        parts.push("Strong shot placement overall — you are using the court effectively.");
+      } else if (midCount > total*0.5 || (leftCount > total*0.8 || rightCount > total*0.8)) {
+        parts.push("Work on aiming for corners, sidelines, and deep areas to make your shots more effective.");
+      } else {
+        parts.push("Some shots were well placed, but try to be more consistent in aiming away from your opponent.");
+      }
+
+      let overall = "";
+      if (frontCount>total*0.4 && backCount>total*0.4) {
+        overall = "Good use of front and back court. Keep mixing shots to challenge your opponent.";
+      } else if (midCount>total*0.5) {
+        overall = "Too many shots in the mid court. Aim deeper or closer to the net for tougher returns.";
+      } else {
+        overall = "Try to balance left and right placement, and use the whole court.";
+      }
+
+      parts.push("");
+      parts.push("Overall Feedback");
+      parts.push(overall);
+
+      return { text: parts.join("\\n"), overall };
+    }
+
+    // --- PDF export ---
+    document.getElementById("generateReport").addEventListener("click", () => {
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF();
+      let y = 20;
+
+      const observer = document.getElementById("observerName").value || "Observer";
+      const player   = document.getElementById("playerName").value || "Player";
+      const dateVal  = document.getElementById("sessionDate").value || "(no date)";
+      const feedbackObj = analyzeAllShots();
+      const feedback = feedbackObj.text;
+      const overallBox = feedbackObj.overall || "";
+
+      // Header
+      doc.setFontSize(20); doc.text("Badminton Shot Report", 20, y); y += 12;
+      doc.setFontSize(14);
+      doc.text(`Observer: ${observer}`, 20, y); y += 8;
+      doc.text(`Player: ${player}`, 20, y);   y += 8;
+      doc.text(`Date: ${dateVal}`, 20, y);    y += 12;
+
+      // Legend
+      doc.setFontSize(12);
+      doc.setFillColor(0, 0, 255); doc.circle(20, y + 2, 2, 'F'); doc.text("Shot Placement", 25, y + 4);
+      if (withOpponentMode){ doc.setFillColor(255, 0, 0); doc.circle(80, y + 2, 2, 'F'); doc.text("Opponent Position", 85, y + 4); }
+      y += 10;
+      doc.setDrawColor(46,125,50); doc.line(20, y + 4, 40, y + 4); doc.text("Line: Excellent", 45, y + 6);
+      doc.setDrawColor(255,193,7); doc.line(90, y + 4, 110, y + 4); doc.text("Line: Good", 115, y + 6);
+      doc.setDrawColor(229,57,53); doc.line(150, y + 4, 170, y + 4); doc.text("Line: Poor", 175, y + 6);
+      y += 14;
+
+      // Canvas image
+      const imgData = canvas.toDataURL("image/png");
+      const imgW = 170, imgH = (canvas.height * imgW) / canvas.width;
+      if (y + imgH > 270){ doc.addPage(); y = 20; }
+      doc.addImage(imgData, "PNG", 20, y, imgW, imgH); y += imgH + 12;
+
+      // Feedback writing
+      const lines = feedback.split("\\n");
+      const headerSet = new Set(["Shot Quality Breakdown","What the ratings mean","Detailed Shot Analysis","Shot Distribution Feedback","What this means","Best practice","Overall Feedback"]);
+      const writeLine = (txt, isHeader=false) => {
+        const fontSize = isHeader ? 16 : 14;
+        doc.setFontSize(fontSize);
+        const wrapped = doc.splitTextToSize(txt, 170);
+        wrapped.forEach(w => {
+          if (y > 280){ doc.addPage(); y = 20; }
+          doc.text(w, 20, y); y += isHeader ? 8 : 7;
+        });
+        y += isHeader ? 4 : 3;
+      };
+
+      lines.forEach(line => {
+        const t = line.trim();
+        if (!t){ y += 4; return; }
+        writeLine(t, headerSet.has(t));
+      });
+
+      // Highlighted Overall Feedback Box (bold & shaded)
+      if (overallBox){
+        doc.setFont(undefined, "bold");
+        doc.setFontSize(16);
+        const title = "Overall Feedback";
+        const titleW = doc.getTextWidth(title);
+
+        doc.setFont(undefined, "normal");
+        doc.setFontSize(14);
+        const boxLines = doc.splitTextToSize(overallBox, 170);
+        const lineH = 7, padding = 4, titleH = 10;
+        const contentH = boxLines.length * lineH + titleH + padding*3;
+
+        if (y + contentH + 10 > 280){ doc.addPage(); y = 20; }
+
+        doc.setFillColor(255, 249, 196);
+        doc.setDrawColor(255, 215, 64);
+        doc.roundedRect(16, y, 178, contentH, 3, 3, "FD");
+
+        doc.setFont(undefined, "bold");
+        doc.setFontSize(16);
+        doc.text(title, 20, y + 10);
+
+        doc.setFont(undefined, "normal");
+        doc.setFontSize(14);
+        let yy = y + 18;
+        boxLines.forEach(line => { doc.text(line, 20, yy); yy += lineH; });
+        y = yy + 6;
+      }
+
+      doc.save("Badminton_Shot_Report.pdf");
+    });
+
+    // Initial draw
+    redraw();
+  </script>
+</body>
+</html>
